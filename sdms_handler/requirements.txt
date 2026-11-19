@@ -1,0 +1,1 @@
+# boto3 is already included in the AWS Lambda runtime - no need to package it

@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SDMS - Student and Department Management System (serverless, SAM)
+
+Parameters:
+  StageName:
+    Type: String
+    Default: dev
+    Description: API Gateway stage name
+  SesFromEmail:
+    Type: String
+    Description: SES sender email for welcome emails (must be verified)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 256
+
+Resources:
+
+  # ---------------- DynamoDB ----------------
+  StudentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: studentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: studentId
+          KeyType: HASH
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+  DepartmentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: departmentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: departmentId
+          KeyType: HASH
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+  # ---------------- SQS (async welcome-email queue) ----------------
+  StudentEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-student-events
+      # SQS requirement: visibility timeout >= 6x the consumer Lambda timeout (15s)
+      VisibilityTimeout: 120
+      # After 5 failed processing attempts, park the message here instead of
+      # retrying forever. Inspect/debug, then move back to the main queue.
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt StudentEventsDLQ.Arn
+        maxReceiveCount: 5
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+  # Dead-letter queue: holds messages the worker couldn't process after 5 tries
+  StudentEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-student-events-dlq
+      MessageRetentionPeriod: 1209600  # keep failed messages for 14 days
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+  # ---------------- SES (sender identity for welcome emails) ----------------
+  # Creating this sends a verification email to SesFromEmail - click the link
+  # before any email will actually go out (SES sandbox also requires verified recipients)
+  SesEmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref SesFromEmail
+
+  # ---------------- Cognito ----------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      UserPoolTags:
+        Project: SDMS
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub sdms-${AWS::AccountId}-${StageName}
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub ${AWS::StackName}-client
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      SupportedIdentityProviders:
+        - COGNITO
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+      CallbackURLs:
+        - https://oauth.pstmn.io/v1/callback
+
+  # ---------------- API Gateway (REST API) ----------------
+  SdmsApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: sdms-management-api
+      StageName: !Ref StageName
+      Auth:
+        DefaultAuthorizer: SdmsCognitoAuth
+        Authorizers:
+          SdmsCognitoAuth:
+            UserPoolArn: !GetAtt UserPool.Arn
+            Identity:
+              Header: Authorization
+      Models:
+        StudentCreateModel:
+          type: object
+          required:
+            - name
+            - email
+            - departmentId
+          properties:
+            name:
+              type: string
+              minLength: 1
+            email:
+              type: string
+              pattern: '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+            departmentId:
+              type: string
+              minLength: 1
+        StudentUpdateModel:
+          # Partial update: fields optional, but body must be a non-empty object
+          type: object
+          minProperties: 1
+          properties:
+            name:
+              type: string
+              minLength: 1
+            email:
+              type: string
+              pattern: '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+            departmentId:
+              type: string
+              minLength: 1
+        DepartmentCreateModel:
+          type: object
+          required:
+            - departmentName
+          properties:
+            departmentName:
+              type: string
+              minLength: 1
+            description:
+              type: string
+
+  # ---------------- Lambda ----------------
+  SdmsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: SDMS CRUD handler (students and departments)
+      CodeUri: sdms_handler/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          STUDENTS_TABLE: !Ref StudentsTable
+          DEPARTMENTS_TABLE: !Ref DepartmentsTable
+          DYNAMODB_ENDPOINT: ""
+          STUDENT_EVENTS_QUEUE_URL: !Ref StudentEventsQueue
+      Tags:
+        Project: SDMS
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StudentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DepartmentsTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt StudentEventsQueue.QueueName
+      Events:
+        Welcome:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /
+            Method: get
+            Auth:
+              Authorizer: NONE
+        CreateStudent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /students
+            Method: post
+            Auth:
+              Authorizer: SdmsCognitoAuth
+            RequestModel:
+              Model: StudentCreateModel
+              Required: true
+        ListStudents:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /students
+            Method: get
+            Auth:
+              Authorizer: NONE
+        GetStudent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /students/{studentId}
+            Method: get
+            Auth:
+              Authorizer: SdmsCognitoAuth
+        UpdateStudent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /students/{studentId}
+            Method: put
+            Auth:
+              Authorizer: SdmsCognitoAuth
+            RequestModel:
+              Model: StudentUpdateModel
+              Required: true
+        DeleteStudent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /students/{studentId}
+            Method: delete
+            Auth:
+              Authorizer: SdmsCognitoAuth
+        CreateDepartment:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /departments
+            Method: post
+            Auth:
+              Authorizer: SdmsCognitoAuth
+            RequestModel:
+              Model: DepartmentCreateModel
+              Required: true
+        ListDepartments:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /departments
+            Method: get
+            Auth:
+              Authorizer: NONE
+        DeleteDepartment:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SdmsApi
+            Path: /departments/{departmentId}
+            Method: delete
+            Auth:
+              Authorizer: SdmsCognitoAuth
+
+  # ---------------- Lambda: email worker (SQS consumer) ----------------
+  EmailWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Consumes student-created events from SQS and sends welcome emails via SES
+      CodeUri: sdms_handler/
+      Handler: email_worker.lambda_handler
+      Timeout: 15
+      Environment:
+        Variables:
+          SES_FROM_EMAIL: !Ref SesFromEmail
+      Tags:
+        Project: SDMS
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesEmailIdentity}
+      Events:
+        StudentCreated:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt StudentEventsQueue.Arn
+            BatchSize: 5
+            # Tell Lambda to honour a partial-failure response so only
+            # failed messages are retried, not the whole batch
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # ---------------- CloudWatch Logs ----------------
+  SdmsFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SdmsFunction}
+      RetentionInDays: 14
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+  EmailWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${EmailWorkerFunction}
+      RetentionInDays: 14
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+  # ---------------- Resource Group ----------------
+  SdmsResourceGroup:
+    Type: AWS::ResourceGroups::Group
+    Properties:
+      Name: !Sub "sdms-resources-${StageName}"
+      Description: All SDMS project resources tagged Project SDMS
+      ResourceQuery:
+        Type: TAG_FILTERS_1_0
+        Query:
+          ResourceTypeFilters:
+            - AWS::AllSupported
+          TagFilters:
+            - Key: Project
+              Values:
+                - SDMS
+      Tags:
+        - Key: Project
+          Value: SDMS
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the SDMS API
+    Value: !Sub https://${SdmsApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
+  UserPoolId:
+    Description: Cognito user pool ID
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito app client ID
+    Value: !Ref UserPoolClient
+  ResourceGroupArn:
+    Description: Resource Group that collects all Project=SDMS tagged resources
+    Value: !GetAtt SdmsResourceGroup.Arn
+  HostedUiBaseUrl:
+    Description: Cognito hosted UI base URL (append /login?client_id=...&response_type=code&scope=openid+email&redirect_uri=...)
+    Value: !Sub https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
+  StudentEventsQueueUrl:
+    Description: SQS queue holding student-created events (consumed by the email worker)
+    Value: !Ref StudentEventsQueue
+  StudentEventsDLQUrl:
+    Description: Dead-letter queue - messages that failed email delivery 5 times land here
+    Value: !Ref StudentEventsDLQ
+  SesIdentity:
+    Description: SES sender identity - must be verified before emails send
+    Value: !Ref SesEmailIdentity
