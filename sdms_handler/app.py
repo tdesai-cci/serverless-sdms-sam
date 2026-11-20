@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import uuid
@@ -6,6 +7,8 @@ import uuid
 import boto3
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
+
+from sdms_config import get_param
 
 
 # Connect to DynamoDB (runs once per cold start).
@@ -21,6 +24,13 @@ departments_table = dynamodb.Table(os.environ["DEPARTMENTS_TABLE"])
 
 # SQS client for async events (runs once per cold start)
 sqs = boto3.client("sqs")
+
+# Runtime config lives in SSM Parameter Store under this prefix
+# (e.g. /sdms/dev/config/log-level) - read via sdms_config.get_param
+PARAM_PREFIX = os.environ["SDMS_PARAM_PREFIX"]
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)  # default until the SSM value is read
 
 
 # Common response function
@@ -112,7 +122,7 @@ def create_student(body):
             })
         )
     except Exception:
-        print(f"Warning: failed to enqueue welcome email for {email}")
+        logger.exception("Failed to enqueue welcome email for %s", email)
 
     return response(201, {
         "message": "Student created successfully",
@@ -367,18 +377,22 @@ def delete_department(department_id):
 # Main Lambda handler
 def lambda_handler(event, context):
 
-    print("Received event:", json.dumps(event))
-
     method = event.get("httpMethod")
     resource = event.get("resource")
     path_parameters = event.get("pathParameters") or {}
 
     try:
+        # Log level comes from SSM Parameter Store (cached ~60s), so
+        # verbosity can be tuned at runtime without redeploying:
+        # DEBUG shows full request events, INFO hides them
+        logger.setLevel(get_param(f"{PARAM_PREFIX}/config/log-level"))
+        logger.debug("Received event: %s", json.dumps(event))
 
         # Welcome endpoint
         if method == "GET" and resource == "/":
+            app_name = get_param(f"{PARAM_PREFIX}/config/app-name")
             return response(200, {
-                "message": "Welcome to Student and Department Management System API!"
+                "message": f"Welcome to {app_name} API!"
             })
 
         # Student endpoints
@@ -452,14 +466,14 @@ def lambda_handler(event, context):
         })
 
     except ClientError as error:
-        print("DynamoDB error:", error.response)
+        logger.error("DynamoDB error: %s", error.response)
 
         return response(500, {
             "error": "Database operation failed"
         })
 
-    except Exception as error:
-        print("Unexpected error:", str(error))
+    except Exception:
+        logger.exception("Unexpected error")
 
         return response(500, {
             "error": "Internal server error"

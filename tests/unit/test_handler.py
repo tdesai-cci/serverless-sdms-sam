@@ -41,6 +41,7 @@ def app(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("STUDENTS_TABLE", "students")
     monkeypatch.setenv("DEPARTMENTS_TABLE", "departments")
+    monkeypatch.setenv("SDMS_PARAM_PREFIX", "/sdms/dev")
 
     with mock_aws():
         dynamodb = boto3.resource("dynamodb")
@@ -59,6 +60,23 @@ def app(monkeypatch):
                 {"AttributeName": "departmentId", "AttributeType": "S"}
             ],
             BillingMode="PAY_PER_REQUEST",
+        )
+
+        # SQS queue + SSM parameters the app reads at runtime
+        # (in AWS these are created by CloudFormation)
+        queue_url = boto3.client("sqs").create_queue(
+            QueueName="student-events"
+        )["QueueUrl"]
+        monkeypatch.setenv("STUDENT_EVENTS_QUEUE_URL", queue_url)
+
+        ssm = boto3.client("ssm")
+        ssm.put_parameter(
+            Name="/sdms/dev/config/log-level", Value="INFO", Type="String"
+        )
+        ssm.put_parameter(
+            Name="/sdms/dev/config/app-name",
+            Value="Student and Department Management System",
+            Type="String",
         )
 
         import app as app_module

@@ -82,6 +82,68 @@ Resources:
     Properties:
       EmailIdentity: !Ref SesFromEmail
 
+  # ---------------- SSM Parameter Store (externalized configuration) ----------
+  # App settings live here instead of Lambda env vars: values can be changed
+  # at runtime (visible within ~60s) without redeploying the stack.
+  # Note: CloudFormation cannot create SecureString - real secrets belong in
+  # Secrets Manager; Parameter Store here holds non-secret config only.
+  LogLevelParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /sdms/${StageName}/config/log-level
+      Type: String
+      Value: INFO
+      Description: Log verbosity for SDMS Lambdas (DEBUG, INFO, WARNING, ERROR)
+      Tags:
+        Project: SDMS
+
+  AppNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /sdms/${StageName}/config/app-name
+      Type: String
+      Value: Student and Department Management System
+      Description: Application display name used in API responses
+      Tags:
+        Project: SDMS
+
+  SesFromAddressParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /sdms/${StageName}/email/from-address
+      Type: String
+      Value: !Ref SesFromEmail
+      Description: Verified SES sender address for welcome emails
+      Tags:
+        Project: SDMS
+
+  WelcomeSubjectParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /sdms/${StageName}/email/welcome-subject
+      Type: String
+      Value: "Welcome to SDMS, {name}!"
+      Description: Welcome email subject - supports the {name} placeholder
+      Tags:
+        Project: SDMS
+
+  WelcomeTemplateParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /sdms/${StageName}/email/welcome-template
+      Type: String
+      Value: |
+        Hi {name},
+
+        Welcome to the Student and Department Management System! Your student
+        account has been created (ID: {studentId}, department: {departmentId}).
+
+        Regards,
+        SDMS Team
+      Description: Welcome email body - supports {name}, {studentId}, {departmentId}
+      Tags:
+        Project: SDMS
+
   # ---------------- Cognito ----------------
   UserPool:
     Type: AWS::Cognito::UserPool
@@ -197,6 +259,7 @@ Resources:
           DEPARTMENTS_TABLE: !Ref DepartmentsTable
           DYNAMODB_ENDPOINT: ""
           STUDENT_EVENTS_QUEUE_URL: !Ref StudentEventsQueue
+          SDMS_PARAM_PREFIX: !Sub /sdms/${StageName}
       Tags:
         Project: SDMS
       Policies:
@@ -206,6 +269,13 @@ Resources:
             TableName: !Ref DepartmentsTable
         - SQSSendMessagePolicy:
             QueueName: !GetAtt StudentEventsQueue.QueueName
+        # Read config from Parameter Store - scoped to our parameters only,
+        # never Resource: "*"
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sdms/*
       Events:
         Welcome:
           Type: Api
@@ -299,7 +369,7 @@ Resources:
       Timeout: 15
       Environment:
         Variables:
-          SES_FROM_EMAIL: !Ref SesFromEmail
+          SDMS_PARAM_PREFIX: !Sub /sdms/${StageName}
       Tags:
         Project: SDMS
       Policies:
@@ -309,6 +379,11 @@ Resources:
                 - ses:SendEmail
                 - ses:SendRawEmail
               Resource: !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesEmailIdentity}
+            # Read sender/subject/template from Parameter Store (scoped, not *)
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sdms/*
       Events:
         StudentCreated:
           Type: SQS
@@ -383,3 +458,6 @@ Outputs:
   SesIdentity:
     Description: SES sender identity - must be verified before emails send
     Value: !Ref SesEmailIdentity
+  ConfigParameterPrefix:
+    Description: SSM Parameter Store prefix holding SDMS runtime configuration
+    Value: !Sub /sdms/${StageName}
