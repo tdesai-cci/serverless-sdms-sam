@@ -1,130 +1,312 @@
-# test-sam
+# SDMS — Student & Department Management System (AWS SAM)
 
-This project contains source code and supporting files for a serverless application that you can deploy with the SAM CLI. It includes the following files and folders.
+A serverless CRUD API on AWS, built with the **AWS SAM** framework: public reads,
+Cognito-authenticated writes, DynamoDB storage, and an async welcome-email pipeline
+(SQS → Lambda → SES) with a dead-letter queue and runtime configuration in
+SSM Parameter Store.
 
-- hello_world - Code for the application's Lambda function.
-- events - Invocation events that you can use to invoke the function.
-- tests - Unit tests for the application code. 
-- template.yaml - A template that defines the application's AWS resources.
+```
+                 ┌──────────────────────────────────────────────────────────────┐
+                 │  AWS Cloud · ap-south-1 · stack: test-sam                    │
+                 │                                                              │
+  Client ──login─► Cognito User Pool                                            │
+    │                ▲ JWT                                                      │
+    └──HTTPS────────►│ API Gateway ──► API Lambda ──► DynamoDB (students /      │
+                     │  (authorizer)      │            departments)            │
+                     └────────────────────│                                    │
+                                          │ event (fire-and-forget)            │
+                                          ▼                                    │
+                              SQS (student-events) ──► Email Worker ──► SES ──► inbox
+                                    │  ▲                                          │
+                                    │  └── retries ×5                              │
+                                    ▼                                              │
+                              DLQ (dead-letter)                                   │
+                                                                                  │
+  SSM Parameter Store ──config──► API Lambda + Email Worker (60s cache, no deploy)│
+                 └──────────────────────────────────────────────────────────────┘
+```
 
-The application uses several AWS resources, including Lambda functions and an API Gateway API. These resources are defined in the `template.yaml` file in this project. You can update the template to add AWS resources through the same deployment process that updates your application code.
+**Design highlights**
 
-If you prefer to use an integrated development environment (IDE) to build and test your application, you can use the AWS Toolkit.  
-The AWS Toolkit is an open source plug-in for popular IDEs that uses the SAM CLI to build and deploy serverless applications on AWS. The AWS Toolkit also adds a simplified step-through debugging experience for Lambda function code. See the following links to get started.
+| Feature | Why |
+|---|---|
+| `GET` routes public, all writes require a Cognito JWT | Reads are safe to expose; writes are protected |
+| Single API Lambda routes all paths | Simple, one handler, one deploy unit |
+| SQS between "create" and "email" | API responds in ~100ms; email speed never blocks a write |
+| DLQ after 5 failed attempts | Poison messages are parked, never retried forever |
+| Config in SSM Parameter Store | Change log level / email copy at runtime — no redeploy |
+| On-demand DynamoDB tables | Zero capacity planning, pay per request |
 
-* [CLion](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [GoLand](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [IntelliJ](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [WebStorm](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [Rider](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [PhpStorm](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [PyCharm](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [RubyMine](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [DataGrip](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [VS Code](https://docs.aws.amazon.com/toolkit-for-vscode/latest/userguide/welcome.html)
-* [Visual Studio](https://docs.aws.amazon.com/toolkit-for-visual-studio/latest/user-guide/welcome.html)
+---
 
-## Deploy the sample application
+## Project structure
 
-The Serverless Application Model Command Line Interface (SAM CLI) is an extension of the AWS CLI that adds functionality for building and testing Lambda applications. It uses Docker to run your functions in an Amazon Linux environment that matches Lambda. It can also emulate your application's build environment and API.
+```
+test-sam/
+├── template.yaml              # SAM template: API, Lambdas, DynamoDB, SQS, DLQ, SES, SSM, Cognito
+├── samconfig.toml             # baked-in deploy config (stack, region, profile, tags, params)
+├── sdms_handler/              # CodeUri — zipped into BOTH Lambdas
+│   ├── app.py                 # API Lambda: router + CRUD (Handler: app.lambda_handler)
+│   ├── email_worker.py        # Email Worker: SQS → SES (Handler: email_worker.lambda_handler)
+│   ├── sdms_config.py         # shared SSM reader with 60s TTL cache (imported by both)
+│   └── requirements.txt       # empty — no runtime dependencies, no Docker needed
+├── tests/
+│   ├── unit/test_handler.py   # 12 moto tests, run offline
+│   └── integration/           # hits the deployed API
+├── scripts/
+│   ├── e2e_test.sh            # full end-to-end test (auth → CRUD → queue → DLQ)
+│   └── check_worker_logs.sh   # tail EmailWorker + API logs
+└── README.md
+```
 
-To use the SAM CLI, you need the following tools.
+---
 
-* SAM CLI - [Install the SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install.html)
-* [Python 3 installed](https://www.python.org/downloads/)
-* Docker - [Install Docker community edition](https://hub.docker.com/search/?type=edition&offering=community)
+## Prerequisites
 
-To build and deploy your application for the first time, run the following in your shell:
+* **AWS CLI v2** and **SAM CLI** installed
+* **Python 3.12**
+* An AWS **SSO profile** named `company-dev` (all commands below assume it)
+* ❌ **No Docker needed** — `requirements.txt` is empty, so builds run locally
+
+---
+
+## Run the application — full walkthrough
+
+All commands are run from the project root (in WSL: `/mnt/d/Projects/Learning/sam-test/test-sam`).
+
+### 1. Log in to AWS (SSO)
 
 ```bash
-sam build --use-container
-sam deploy --guided
+aws sso login --profile company-dev
 ```
 
-The first command will build the source of your application. The second command will package and deploy your application to AWS, with a series of prompts:
-
-* **Stack Name**: The name of the stack to deploy to CloudFormation. This should be unique to your account and region, and a good starting point would be something matching your project name.
-* **AWS Region**: The AWS region you want to deploy your app to.
-* **Confirm changes before deploy**: If set to yes, any change sets will be shown to you before execution for manual review. If set to no, the AWS SAM CLI will automatically deploy application changes.
-* **Allow SAM CLI IAM role creation**: Many AWS SAM templates, including this example, create AWS IAM roles required for the AWS Lambda function(s) included to access AWS services. By default, these are scoped down to minimum required permissions. To deploy an AWS CloudFormation stack which creates or modifies IAM roles, the `CAPABILITY_IAM` value for `capabilities` must be provided. If permission isn't provided through this prompt, to deploy this example you must explicitly pass `--capabilities CAPABILITY_IAM` to the `sam deploy` command.
-* **Save arguments to samconfig.toml**: If set to yes, your choices will be saved to a configuration file inside the project, so that in the future you can just re-run `sam deploy` without parameters to deploy changes to your application.
-
-You can find your API Gateway Endpoint URL in the output values displayed after deployment.
-
-## Use the SAM CLI to build and test locally
-
-Build your application with the `sam build --use-container` command.
+### 2. Run the unit tests (offline, no AWS needed)
 
 ```bash
-test-sam$ sam build --use-container
+python -m pytest tests/unit -v
 ```
 
-The SAM CLI installs dependencies defined in `hello_world/requirements.txt`, creates a deployment package, and saves it in the `.aws-sam/build` folder.
+Expected: **12 passed**. These use [moto](https://github.com/getmoto/moto) to mock
+DynamoDB, SQS and SSM in-process.
 
-Test a single function by invoking it directly with a test event. An event is a JSON document that represents the input that the function receives from the event source. Test events are included in the `events` folder in this project.
-
-Run functions locally and invoke them with the `sam local invoke` command.
+### 3. Validate, build, deploy
 
 ```bash
-test-sam$ sam local invoke HelloWorldFunction --event events/event.json
+sam validate        # lint the template (lint = true in samconfig.toml)
+sam build           # cached = true in samconfig — no --use-container needed
+sam deploy          # confirm the changeset with: y
 ```
 
-The SAM CLI can also emulate your application's API. Use the `sam local start-api` to run the API locally on port 3000.
+`samconfig.toml` supplies everything: stack `test-sam`, region `ap-south-1`, profile
+`company-dev`, tag `Project=SDMS`, and parameters `StageName=dev` /
+`SesFromEmail=tanmay.desai.00608@gmail.com` — so no flags are required.
+
+> **Golden rule:** `sam deploy` reads `.aws-sam/build/template.yaml`.
+> Always run `sam build` after *any* template or code change.
+
+### 4. Grab the stack outputs
 
 ```bash
-test-sam$ sam local start-api
-test-sam$ curl http://localhost:3000/
+aws cloudformation describe-stacks --stack-name test-sam \
+  --region ap-south-1 --profile company-dev \
+  --query 'Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}' --output table
 ```
 
-The SAM CLI reads the application template to determine the API's routes and the functions that they invoke. The `Events` property on each function's definition includes the route and method for each path.
+Save these three — everything below references them:
 
-```yaml
-      Events:
-        HelloWorld:
-          Type: Api
-          Properties:
-            Path: /hello
-            Method: get
-```
+| Output | Used for |
+|---|---|
+| `ApiUrl` | base URL for all curl / Postman calls |
+| `UserPoolId` | creating the Cognito user |
+| `UserPoolClientId` | `initiate-auth` (Postman "Get Token" too) |
 
-## Add a resource to your application
-The application template uses AWS Serverless Application Model (AWS SAM) to define application resources. AWS SAM is an extension of AWS CloudFormation with a simpler syntax for configuring common serverless application resources such as functions, triggers, and APIs. For resources not included in [the SAM specification](https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md), you can use standard [AWS CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-template-resource-type-ref.html) resource types.
+### 5. Verify the SES sender (once per fresh deploy)
 
-## Fetch, tail, and filter Lambda function logs
-
-To simplify troubleshooting, SAM CLI has a command called `sam logs`. `sam logs` lets you fetch logs generated by your deployed Lambda function from the command line. In addition to printing the logs on the terminal, this command has several nifty features to help you quickly find the bug.
-
-`NOTE`: This command works for all AWS Lambda functions; not just the ones you deploy using SAM.
+Creating `SesEmailIdentity` sent a verification email to
+`tanmay.desai.00608@gmail.com` — **click the "Verify email address" link in that
+inbox**, then confirm:
 
 ```bash
-test-sam$ sam logs -n HelloWorldFunction --stack-name "test-sam" --tail
+aws ses get-identity-verification-attributes \
+  --identities tanmay.desai.00608@gmail.com \
+  --region ap-south-1 --profile company-dev
 ```
 
-You can find more information and examples about filtering Lambda function logs in the [SAM CLI Documentation](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-logging.html).
+Expect `"VerificationStatus": "Success"`.
+
+> SES is in **sandbox**: recipients must be verified too. For demos, use the same
+> verified Gmail address as the test student's email.
+
+### 6. Create a Cognito user (two-step)
+
+```bash
+# Step A — create with a temporary password
+aws cognito-idp admin-create-user --user-pool-id <USER_POOL_ID> \
+  --username tanmay.desai.00608@gmail.com --temporary-password 'Tanmay12345' \
+  --region ap-south-1 --profile company-dev
+
+# Step B — make it permanent (required: admin-create-user always starts FORCE_CHANGE_PASSWORD,
+# and admin-create-user has no flag to skip it)
+aws cognito-idp admin-set-user-password --user-pool-id <USER_POOL_ID> \
+  --username tanmay.desai.00608@gmail.com --password 'Tanmay12345' --permanent \
+  --region ap-south-1 --profile company-dev
+```
+
+### 7. Get an auth token
+
+```bash
+aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH \
+  --client-id <USER_POOL_CLIENT_ID> \
+  --auth-parameters USERNAME=tanmay.desai.00608@gmail.com,PASSWORD=Tanmay12345 \
+  --region ap-south-1 --profile company-dev \
+  --query 'AuthenticationResult.IdToken' --output text
+```
+
+A long `eyJ...` string = success. Save it:
+
+```bash
+TOKEN="eyJ..."          # paste the IdToken here
+API="<API_URL>"         # paste the ApiUrl output here, e.g. https://xxxx.execute-api.ap-south-1.amazonaws.com/dev
+```
+
+### 8. Test the API
+
+```bash
+# --- Public reads (no token) ---
+curl -s $API/                       # welcome message, app name comes from SSM
+curl -s $API/students               # 200 + list
+curl -s $API/departments            # 200 + list
+
+# --- Writes are protected: missing token → 401 ---
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $API/departments \
+  -H 'Content-Type: application/json' -d '{"departmentName":"NoAuth"}'
+
+# --- Authenticated writes (token goes RAW in Authorization — no "Bearer " prefix) ---
+curl -s -X POST $API/departments \
+  -H "Authorization: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"departmentName":"Computer Science","description":"demo dept"}'
+
+curl -s -X POST $API/students \
+  -H "Authorization: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"Ada Lovelace","email":"tanmay.desai.00608@gmail.com","departmentId":"<ID from previous call>"}'
+```
+
+The student `POST` returns `201` **immediately** — the email is still queued.
+
+### 9. Watch the async pipeline
+
+```bash
+# Worker logs — expect: "Welcome email sent to tanmay.desai.00608@gmail.com (...)"
+sam logs -n EmailWorkerFunction --stack-name test-sam --tail
+
+# Queue and DLQ should both drain to 0
+aws sqs get-queue-attributes --queue-url <StudentEventsQueueUrl> \
+  --attribute-names ApproximateNumberOfMessages --region ap-south-1 --profile company-dev
+aws sqs get-queue-attributes --queue-url <StudentEventsDLQUrl> \
+  --attribute-names ApproximateNumberOfMessages --region ap-south-1 --profile company-dev
+```
+
+Then check the inbox for **"Welcome to SDMS, Ada Lovelace!"** 📧
+
+### 10. Change config at runtime — no redeploy (SSM demo)
+
+```bash
+# Change the app name
+aws ssm put-parameter --name /sdms/dev/config/app-name --type String \
+  --value 'My Demo App' --overwrite --region ap-south-1 --profile company-dev
+
+# Within ~60s (cache TTL) the API answers with the new name:
+curl -s $API/
+# → {"message": "Welcome to My Demo App API!"}
+
+# Revert
+aws ssm put-parameter --name /sdms/dev/config/app-name --type String \
+  --value 'Student and Department Management System' --overwrite \
+  --region ap-south-1 --profile company-dev
+```
+
+Other tunables: `/sdms/dev/config/log-level` (`INFO` → `DEBUG` dumps full request
+events), `/sdms/dev/email/welcome-subject` and `/sdms/dev/email/welcome-template`
+(next email uses the new wording).
+
+> ⚠️ These values are CloudFormation-managed — your console/CLI edits are runtime
+> tuning only and **revert to template defaults on the next `sam deploy`**.
+
+### 11. (Optional) Postman
+
+1. Collection variable `baseUrl` = `ApiUrl` output, `basePath` = `dev`
+2. **Get Token** request: `POST` via `InitiateAuth`, `USER_PASSWORD_AUTH`,
+   `ClientId` = `UserPoolClientId` output, body:
+   ```json
+   {"AuthFlow":"USER_PASSWORD_AUTH","ClientId":"<USER_POOL_CLIENT_ID>",
+    "AuthParameters":{"USERNAME":"tanmay.desai.00608@gmail.com","PASSWORD":"Tanmay12345"}}
+   ```
+3. Collection auth: **API Key-type / raw token** = `{{token}}` → sent as
+   `Authorization: <IdToken>` (no `Bearer` prefix — that's what the API Gateway
+   Cognito authorizer expects)
+
+---
 
 ## Tests
 
-Tests are defined in the `tests` folder in this project. Use PIP to install the test dependencies and run tests.
-
 ```bash
-test-sam$ pip install -r tests/requirements.txt --user
-# unit test
-test-sam$ python -m pytest tests/unit -v
-# integration test, requiring deploying the stack first.
-# Create the env variable AWS_SAM_STACK_NAME with the name of the stack we are testing
-test-sam$ AWS_SAM_STACK_NAME="test-sam" python -m pytest tests/integration -v
+# Unit tests — offline, mocked with moto
+python -m pytest tests/unit -v
+
+# Integration tests — need the stack deployed
+AWS_SAM_STACK_NAME="test-sam" python -m pytest tests/integration -v
 ```
+
+---
 
 ## Cleanup
 
-To delete the sample application that you created, use the AWS CLI. Assuming you used your project name for the stack name, you can run the following:
+```bash
+sam delete
+```
+
+Answer the prompts:
+
+* **Delete the stack test-sam?** → `y`
+* **Delete the artifact bucket?** → `n` (safe to keep — other stacks may share it)
+
+Confirm it's gone (it should error):
 
 ```bash
-sam delete --stack-name "test-sam"
+aws cloudformation describe-stacks --stack-name test-sam \
+  --region ap-south-1 --profile company-dev
+# ValidationError: Stack ... does not exist  ✅
 ```
+
+**What a fresh `sam delete` + `sam deploy` cycle resets:**
+
+* New API URL → update Postman `baseUrl`
+* New user pool + client → update `ClientId`, re-create the user (step 6)
+* Cognito users are deleted with the pool → re-provision before demoing
+* SSM values revert to template defaults
+* SES identity is recreated → **click a new verification email** (step 5)
+* Orphan stacks/resources *not* in this template are untouched —
+  `sam delete` only removes what's in `test-sam`
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `401` on writes | Token missing/expired — re-run step 7; remember: **raw token, no `Bearer`** |
+| `403` / `NotAuthorizedException` on login | User in `FORCE_CHANGE_PASSWORD` — run step 6B (`admin-set-user-password --permanent`) |
+| Email never arrives | 1) SES link not clicked (step 5) 2) recipient not verified (sandbox) 3) check worker logs (step 9) |
+| Messages piling in DLQ | `sam logs -n EmailWorkerFunction` — the exception is logged per message; fix, then redrive |
+| `GET /` returns stale name | 60s SSM cache TTL working as designed — wait it out |
+| Deploy says changes but old code runs | You skipped `sam build` — build, then deploy again |
+
+---
 
 ## Resources
 
-See the [AWS SAM developer guide](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/what-is-sam.html) for an introduction to SAM specification, the SAM CLI, and serverless application concepts.
-
-Next, you can use AWS Serverless Application Repository to deploy ready to use Apps that go beyond hello world samples and learn how authors developed their applications: [AWS Serverless Application Repository main page](https://aws.amazon.com/serverless/serverlessrepo/)
+* [AWS SAM developer guide](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/what-is-sam.html)
+* [SAM template: `AWS::Serverless::Function`](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-function.html)
+* [Lambda SQS event source mapping](https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html)
+* [Amazon SES sending authorization](https://docs.aws.amazon.com/ses/latest/dg/sending-authorization.html)
+* [SSM Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-parameter-store.html)
