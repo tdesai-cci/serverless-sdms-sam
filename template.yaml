@@ -6,7 +6,20 @@ Parameters:
   StageName:
     Type: String
     Default: dev
-    Description: API Gateway stage name
+    Description: API Gateway and SSM parameter stage name
+  AppName:
+    Type: String
+    Default: Student and Department Management System
+    Description: Application display name stored in SSM Parameter Store
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+    Description: Log verbosity for SDMS Lambdas
   SesFromEmail:
     Type: String
     Description: SES sender email for welcome emails (must be verified)
@@ -16,6 +29,12 @@ Globals:
     Runtime: python3.12
     Timeout: 10
     MemorySize: 256
+    Environment:
+      Variables:
+        SDMS_PARAM_PREFIX: !Sub /sdms/${StageName}
+        APP_REGION: !Ref AWS::Region
+    Tags:
+      Project: SDMS
 
 Resources:
 
@@ -33,6 +52,8 @@ Resources:
       Tags:
         - Key: Project
           Value: SDMS
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-students
 
   DepartmentsTable:
     Type: AWS::DynamoDB::Table
@@ -47,65 +68,63 @@ Resources:
       Tags:
         - Key: Project
           Value: SDMS
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-departments
 
   # ---------------- SQS (async welcome-email queue) ----------------
   StudentEventsQueue:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: !Sub ${AWS::StackName}-student-events
-      # SQS requirement: visibility timeout >= 6x the consumer Lambda timeout (15s)
       VisibilityTimeout: 120
-      # After 5 failed processing attempts, park the message here instead of
-      # retrying forever. Inspect/debug, then move back to the main queue.
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt StudentEventsDLQ.Arn
         maxReceiveCount: 5
       Tags:
         - Key: Project
           Value: SDMS
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-student-events
 
-  # Dead-letter queue: holds messages the worker couldn't process after 5 tries
   StudentEventsDLQ:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: !Sub ${AWS::StackName}-student-events-dlq
-      MessageRetentionPeriod: 1209600  # keep failed messages for 14 days
+      MessageRetentionPeriod: 1209600
       Tags:
         - Key: Project
           Value: SDMS
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-student-events-dlq
 
   # ---------------- SES (sender identity for welcome emails) ----------------
-  # Creating this sends a verification email to SesFromEmail - click the link
-  # before any email will actually go out (SES sandbox also requires verified recipients)
   SesEmailIdentity:
     Type: AWS::SES::EmailIdentity
     Properties:
       EmailIdentity: !Ref SesFromEmail
 
   # ---------------- SSM Parameter Store (externalized configuration) ----------
-  # App settings live here instead of Lambda env vars: values can be changed
-  # at runtime (visible within ~60s) without redeploying the stack.
-  # Note: CloudFormation cannot create SecureString - real secrets belong in
-  # Secrets Manager; Parameter Store here holds non-secret config only.
   LogLevelParameter:
     Type: AWS::SSM::Parameter
     Properties:
       Name: !Sub /sdms/${StageName}/config/log-level
       Type: String
-      Value: INFO
+      Value: !Ref LogLevel
       Description: Log verbosity for SDMS Lambdas (DEBUG, INFO, WARNING, ERROR)
       Tags:
         Project: SDMS
+        Name: !Sub ${AWS::StackName}-log-level
 
   AppNameParameter:
     Type: AWS::SSM::Parameter
     Properties:
       Name: !Sub /sdms/${StageName}/config/app-name
       Type: String
-      Value: Student and Department Management System
+      Value: !Ref AppName
       Description: Application display name used in API responses
       Tags:
         Project: SDMS
+        Name: !Sub ${AWS::StackName}-app-name
 
   SesFromAddressParameter:
     Type: AWS::SSM::Parameter
@@ -116,6 +135,7 @@ Resources:
       Description: Verified SES sender address for welcome emails
       Tags:
         Project: SDMS
+        Name: !Sub ${AWS::StackName}-ses-from-address
 
   WelcomeSubjectParameter:
     Type: AWS::SSM::Parameter
@@ -126,6 +146,7 @@ Resources:
       Description: Welcome email subject - supports the {name} placeholder
       Tags:
         Project: SDMS
+        Name: !Sub ${AWS::StackName}-welcome-subject
 
   WelcomeTemplateParameter:
     Type: AWS::SSM::Parameter
@@ -143,6 +164,7 @@ Resources:
       Description: Welcome email body - supports {name}, {studentId}, {departmentId}
       Tags:
         Project: SDMS
+        Name: !Sub ${AWS::StackName}-welcome-template
 
   # ---------------- Cognito ----------------
   UserPool:
@@ -155,6 +177,7 @@ Resources:
         - email
       UserPoolTags:
         Project: SDMS
+        Name: !Sub ${AWS::StackName}-users
       AdminCreateUserConfig:
         AllowAdminCreateUserOnly: true
       Policies:
@@ -195,7 +218,7 @@ Resources:
   SdmsApi:
     Type: AWS::Serverless::Api
     Properties:
-      Name: sdms-management-api
+      Name: !Sub sdms-management-api-${StageName}
       StageName: !Ref StageName
       Auth:
         DefaultAuthorizer: SdmsCognitoAuth
@@ -222,7 +245,6 @@ Resources:
               type: string
               minLength: 1
         StudentUpdateModel:
-          # Partial update: fields optional, but body must be a non-empty object
           type: object
           minProperties: 1
           properties:
@@ -246,7 +268,7 @@ Resources:
             description:
               type: string
 
-  # ---------------- Lambda ----------------
+  # ---------------- Lambda: CRUD API ----------------
   SdmsFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -259,9 +281,8 @@ Resources:
           DEPARTMENTS_TABLE: !Ref DepartmentsTable
           DYNAMODB_ENDPOINT: ""
           STUDENT_EVENTS_QUEUE_URL: !Ref StudentEventsQueue
-          SDMS_PARAM_PREFIX: !Sub /sdms/${StageName}
       Tags:
-        Project: SDMS
+        Name: !Sub ${AWS::StackName}-api-handler
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref StudentsTable
@@ -269,8 +290,6 @@ Resources:
             TableName: !Ref DepartmentsTable
         - SQSSendMessagePolicy:
             QueueName: !GetAtt StudentEventsQueue.QueueName
-        # Read config from Parameter Store - scoped to our parameters only,
-        # never Resource: "*"
         - Statement:
             - Effect: Allow
               Action:
@@ -367,11 +386,8 @@ Resources:
       CodeUri: sdms_handler/
       Handler: email_worker.lambda_handler
       Timeout: 15
-      Environment:
-        Variables:
-          SDMS_PARAM_PREFIX: !Sub /sdms/${StageName}
       Tags:
-        Project: SDMS
+        Name: !Sub ${AWS::StackName}-email-worker
       Policies:
         - Statement:
             - Effect: Allow
@@ -379,7 +395,6 @@ Resources:
                 - ses:SendEmail
                 - ses:SendRawEmail
               Resource: !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesEmailIdentity}
-            # Read sender/subject/template from Parameter Store (scoped, not *)
             - Effect: Allow
               Action:
                 - ssm:GetParameter
@@ -390,35 +405,14 @@ Resources:
           Properties:
             Queue: !GetAtt StudentEventsQueue.Arn
             BatchSize: 5
-            # Tell Lambda to honour a partial-failure response so only
-            # failed messages are retried, not the whole batch
             FunctionResponseTypes:
               - ReportBatchItemFailures
-
-  # ---------------- CloudWatch Logs ----------------
-  SdmsFunctionLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${SdmsFunction}
-      RetentionInDays: 14
-      Tags:
-        - Key: Project
-          Value: SDMS
-
-  EmailWorkerLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${EmailWorkerFunction}
-      RetentionInDays: 14
-      Tags:
-        - Key: Project
-          Value: SDMS
 
   # ---------------- Resource Group ----------------
   SdmsResourceGroup:
     Type: AWS::ResourceGroups::Group
     Properties:
-      Name: !Sub "sdms-resources-${StageName}"
+      Name: !Sub sdms-resources-${StageName}
       Description: All SDMS project resources tagged Project SDMS
       ResourceQuery:
         Type: TAG_FILTERS_1_0
@@ -432,6 +426,8 @@ Resources:
       Tags:
         - Key: Project
           Value: SDMS
+        - Key: Name
+          Value: !Sub sdms-resources-${StageName}
 
 Outputs:
   ApiUrl:
@@ -447,7 +443,7 @@ Outputs:
     Description: Resource Group that collects all Project=SDMS tagged resources
     Value: !GetAtt SdmsResourceGroup.Arn
   HostedUiBaseUrl:
-    Description: Cognito hosted UI base URL (append /login?client_id=...&response_type=code&scope=openid+email&redirect_uri=...)
+    Description: Cognito hosted UI base URL
     Value: !Sub https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
   StudentEventsQueueUrl:
     Description: SQS queue holding student-created events (consumed by the email worker)
