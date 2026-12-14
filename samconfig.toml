@@ -1,11 +1,8 @@
-# More information about the configuration file can be found here:
-# # https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-config.html
 version = 0.1
 
 [default.global.parameters]
-stack_name = "test-sam"
+stack_name = "sdms-dev"
 region = "ap-south-1"
-profile = "company-dev"
 
 [default.build.parameters]
 cached = true
@@ -16,12 +13,16 @@ lint = true
 
 [default.deploy.parameters]
 capabilities = "CAPABILITY_IAM"
-confirm_changeset = true
+confirm_changeset = false
 resolve_s3 = true
-tags = "Project=SDMS"
-s3_prefix = "test-sam"
-parameter_overrides = "StageName=\"dev\" SesFromEmail=\"tanmay.desai.00608@gmail.com\""
+tags = "Project=SDMS Name=sdms-dev"
+s3_prefix = "sdms-dev"
 image_repositories = []
+
+[dev.deploy.parameters]
+stack_name = "sdms-dev"
+s3_prefix = "sdms-dev"
+tags = "Project=SDMS Name=sdms-dev"
 
 [default.package.parameters]
 resolve_s3 = true
