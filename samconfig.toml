@@ -19,9 +19,16 @@ tags = "Project=SDMS Name=sdms-dev"
 s3_prefix = "sdms-dev"
 image_repositories = []
 
+[dev.global.parameters]
+stack_name = "sdms-dev"
+region = "ap-south-1"
+
 [dev.deploy.parameters]
 stack_name = "sdms-dev"
 s3_prefix = "sdms-dev"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+resolve_s3 = true
 tags = "Project=SDMS Name=sdms-dev"
 
 [default.package.parameters]
