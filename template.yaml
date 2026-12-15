@@ -8,9 +8,9 @@ Parameters:
     Default: dev
     Description: API Gateway and SSM parameter stage name
   AppName:
-    Type: String
-    Default: Student and Department Management System
-    Description: Application display name stored in SSM Parameter Store
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /sdms/dev/config/app-name
+    Description: SSM parameter path for application display name
   LogLevel:
     Type: String
     Default: INFO
@@ -21,8 +21,9 @@ Parameters:
       - ERROR
     Description: Log verbosity for SDMS Lambdas
   SesFromEmail:
-    Type: String
-    Description: SES sender email for welcome emails (must be verified)
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /sdms/dev/email/from-address
+    Description: SSM parameter path for verified SES sender email
 
 Globals:
   Function:
@@ -33,6 +34,8 @@ Globals:
       Variables:
         SDMS_PARAM_PREFIX: !Sub /sdms/${StageName}
         APP_REGION: !Ref AWS::Region
+        APP_NAME: !Ref AppName
+        LOG_LEVEL: !Ref LogLevel
     Tags:
       Project: SDMS
 
@@ -102,69 +105,6 @@ Resources:
     Type: AWS::SES::EmailIdentity
     Properties:
       EmailIdentity: !Ref SesFromEmail
-
-  # ---------------- SSM Parameter Store (externalized configuration) ----------
-  LogLevelParameter:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: !Sub /sdms/${StageName}/config/log-level
-      Type: String
-      Value: !Ref LogLevel
-      Description: Log verbosity for SDMS Lambdas (DEBUG, INFO, WARNING, ERROR)
-      Tags:
-        Project: SDMS
-        Name: !Sub ${AWS::StackName}-log-level
-
-  AppNameParameter:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: !Sub /sdms/${StageName}/config/app-name
-      Type: String
-      Value: !Ref AppName
-      Description: Application display name used in API responses
-      Tags:
-        Project: SDMS
-        Name: !Sub ${AWS::StackName}-app-name
-
-  SesFromAddressParameter:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: !Sub /sdms/${StageName}/email/from-address
-      Type: String
-      Value: !Ref SesFromEmail
-      Description: Verified SES sender address for welcome emails
-      Tags:
-        Project: SDMS
-        Name: !Sub ${AWS::StackName}-ses-from-address
-
-  WelcomeSubjectParameter:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: !Sub /sdms/${StageName}/email/welcome-subject
-      Type: String
-      Value: "Welcome to SDMS, {name}!"
-      Description: Welcome email subject - supports the {name} placeholder
-      Tags:
-        Project: SDMS
-        Name: !Sub ${AWS::StackName}-welcome-subject
-
-  WelcomeTemplateParameter:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: !Sub /sdms/${StageName}/email/welcome-template
-      Type: String
-      Value: |
-        Hi {name},
-
-        Welcome to the Student and Department Management System! Your student
-        account has been created (ID: {studentId}, department: {departmentId}).
-
-        Regards,
-        SDMS Team
-      Description: Welcome email body - supports {name}, {studentId}, {departmentId}
-      Tags:
-        Project: SDMS
-        Name: !Sub ${AWS::StackName}-welcome-template
 
   # ---------------- Cognito ----------------
   UserPool:

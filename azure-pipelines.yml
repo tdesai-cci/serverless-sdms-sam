@@ -7,30 +7,42 @@ pool:
   vmImage: 'ubuntu-latest'
 
 stages:
-  - stage: DeployDev
-    displayName: 'Build & Deploy SDMS (Dev)'
+  - stage: Deploy
+    displayName: 'Build & Deploy SDMS ($(Env))'
     jobs:
-      - deployment: DeployDevStack
+      - deployment: DeployStack
         displayName: 'SAM Build & Deploy'
-        environment: 'dev'
+        environment: '$(Env)'
         strategy:
           runOnce:
             deploy:
               steps:
                 - checkout: self
+
                 - task: UsePythonVersion@0
                   displayName: 'Use Python 3.12'
                   inputs:
                     versionSpec: '3.12'
                     addToPath: true
                     architecture: 'x64'
+
                 - task: AWSShellScript@1
-                  displayName: 'SAM Validate, Build & Deploy (dev.sam-param)'
+                  displayName: 'SAM Validate, Build & Deploy (.sam-param)'
                   inputs:
                     awsCredentials: 'aws-sam-deploy'
+                    regionName: 'ap-south-1'
                     scriptType: 'inline'
                     inlineScript: |
                       set -euo pipefail
+                      export Env="$(Env)"
                       sam validate
                       sam build
-                      xargs -r -a dev.sam-param sam deploy --config-env dev --no-confirm-changeset --no-fail-on-empty-changeset --parameter-overrides
+                      envsubst < .sam-param | xargs -r sam deploy \
+                        --stack-name "sdms-$(Env)" \
+                        --region ap-south-1 \
+                        --capabilities CAPABILITY_IAM \
+                        --resolve-s3 \
+                        --no-confirm-changeset \
+                        --no-fail-on-empty-changeset \
+                        --tags "Project=SDMS Name=sdms-$(Env)" \
+                        --parameter-overrides

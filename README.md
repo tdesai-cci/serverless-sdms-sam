@@ -111,6 +111,8 @@ aws cloudformation describe-stacks --stack-name test-sam \
   --region ap-south-1 --profile company-dev \
   --query 'Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}' --output table
 ```
+For Aws Cloudshell:
+`aws cloudformation describe-stacks --stack-name sdms-dev   --region ap-south-1 --query 'Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}' --output table`
 
 Save these three — everything below references them:
 
